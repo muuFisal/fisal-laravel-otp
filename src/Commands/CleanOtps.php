@@ -15,22 +15,10 @@ class CleanOtps extends Command
     public function handle(): int
     {
         try {
-            $now = Carbon::now();
-
-            // Delete invalid tokens
             $invalidCount = Otp::query()->where('valid', false)->delete();
-
-            // Delete expired tokens (still marked valid but expired by created_at + validity)
-            $expiredCount = 0;
-
-            $validOtps = Otp::query()->where('valid', true)->get();
-            foreach ($validOtps as $otp) {
-                $validUntil = (clone $otp->created_at)->addMinutes((int) $otp->validity);
-                if ($now->greaterThan($validUntil)) {
-                    $otp->delete();
-                    $expiredCount++;
-                }
-            }
+            $expiredCount = Otp::query()
+                ->where(fn ($query) => $query->where('expires_at', '<=', Carbon::now())->orWhereNull('expires_at'))
+                ->delete();
 
             $this->info("Invalid tokens deleted: {$invalidCount}");
             $this->info("Expired tokens deleted: {$expiredCount}");

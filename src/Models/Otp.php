@@ -15,6 +15,7 @@ class Otp extends Model
         'validity',
         'attempts',
         'valid',
+        'expires_at',
     ];
 
     protected $hidden = [
@@ -25,5 +26,6 @@ class Otp extends Model
         'valid'    => 'boolean',
         'attempts' => 'integer',
         'validity' => 'integer',
+        'expires_at' => 'datetime',
     ];
 }

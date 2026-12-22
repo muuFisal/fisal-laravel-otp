@@ -1,96 +1,167 @@
 # fisal/laravel-otp
 
-A lightweight Laravel package to generate and validate one-time passwords (OTPs).
+One-time passwords for Laravel: generate, send, throttle and verify, with one active code per purpose.
 
-This is a maintained fork intended for real projects: it adds **OTP type binding** (e.g. `login`, `2fa`) and an **attempts limit**.
+- Codes are bound to an identifier and a purpose (`login`, `password_reset`, ...) and stored hashed.
+- Wrong attempts are limited, and the limit survives transaction rollbacks.
+- Sending is throttled per client, without letting a stranger lock an account out.
+- Delivery uses Laravel notifications, so any channel works.
+- Arabic and English messages, and codes typed with Arabic digits are accepted.
+- `Otp::fake()` for your tests.
+
+Supports PHP 8.1+ and Laravel 9 to 13.
 
 ## Installation
 
 ```bash
-composer require fisal/laravel-otp:^1.0
+composer require fisal/laravel-otp
+php artisan migrate
 ```
 
-## Configuration (optional)
+Upgrading from 1.0? Read the [upgrade notes](CHANGELOG.md) first.
 
-Publish config (optional):
+## Usage
+
+```php
+use Fisal\Otp\Facades\Otp;
+
+// Generate a code and email it
+Otp::for('user@example.com', 'login')->send();
+
+// Verify it (consumed on success)
+$result = Otp::for('user@example.com', 'login')->verify($request->code);
+
+if (! $result->status) {
+    return back()->withErrors(['code' => $result->reason->label()]);
+}
+```
+
+The purpose can be a string or a backed enum.
+
+| Method | What it does |
+|---|---|
+| `send($notifiable = null)` | Creates a code and sends it. The notifiable is optional when the identifier is an email. The result does not contain the code |
+| `generate()` | Creates a code and returns it in `$result->token`, for when you deliver it yourself |
+| `verify($code)` | Checks the code and consumes it on success |
+| `check($code)` | Checks the code without consuming it. Wrong codes still count |
+| `throttle()` | Counts a send before you look the account up, see below |
+
+A failed result has a `reason` (`OtpFailure::NotFound`, `Expired`, `Invalid` or `Locked`) and, after a wrong code, `remaining_attempts`.
+
+### Validation rule
+
+```php
+use Fisal\Otp\Rules\ValidOtp;
+
+public function rules(): array
+{
+    return [
+        'email' => ['required', 'email'],
+        'code' => ['required', new ValidOtp((string) $this->email, 'login')],
+    ];
+}
+```
+
+The rule consumes the code, so do not call `verify()` after it. Keep it on the last field: the code is not consumed when an earlier field failed. Use `->withoutConsuming()` to only check it.
+
+### Not revealing whether an account exists
+
+```php
+$otp = Otp::for($request->email, 'password_reset')->throttle(); // 429 for everyone alike
+
+if ($user = User::firstWhere('email', $request->email)) {
+    $otp->send($user);
+}
+```
+
+## Configuration
 
 ```bash
 php artisan vendor:publish --tag=otp-config
 ```
 
-| Key | Env | Default | Purpose |
-|---|---|---|---|
-| `max_attempts` | `OTP_MAX_ATTEMPTS` | `5` | Failed attempts allowed before the OTP is locked |
-| `cache_store` | `OTP_CACHE_STORE` | default store | Second copy of the attempts counter, see [Security notes](#security-notes) |
+```php
+'defaults' => ['type' => 'numeric', 'length' => 6, 'validity' => 10, /* ... */],
 
-The migration runs automatically. To publish it instead:
-
-```bash
-php artisan vendor:publish --tag=otp-migrations
+'purposes' => [
+    'invitation' => ['validity' => 2880, 'max_attempts' => 3, 'throttle' => ['cooldown' => 300]],
+],
 ```
 
-## Usage
+Each purpose overrides only what it names. Default send limits: one per 60 seconds, 5 per hour and 10 per day for one client, and 30 per day for all clients together. When a limit is hit, `OtpThrottledException` becomes a 429 response with `Retry-After`. Limits use `request()->ip()`, so configure trusted proxies when you are behind one.
 
-### Generate OTP
+Other publish tags: `otp-migrations`, `otp-translations`.
 
-```php
-use Fisal\Otp\Facades\Otp;
-
-// tokenType: numeric | alpha_numeric
-// otpType: purpose binding (login | 2fa | reset_password | ...)
-$result = Otp::generate(
-    identifier: '201001234567',
-    tokenType: 'numeric',
-    length: 6,
-    validity: 5,
-    otpType: 'login'
-);
-
-$token = $result->token;
-```
-
-`length` must be 4 to 64 and `validity` at least 1 minute; anything else throws an `InvalidArgumentException`. Alphanumeric tokens leave out look-alike characters (`0/o`, `1/l/i`).
-
-You can also inject the `Fisal\Otp\Otp` service instead of using the facade.
-
-### Validate OTP (consumes on success)
+### Your own message or channel
 
 ```php
-$result = Otp::validate(
-    identifier: '201001234567',
-    token: '123456',
-    otpType: 'login'
-);
+use Fisal\Otp\Notifications\OtpNotification;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
+use Illuminate\Contracts\Queue\ShouldQueue;
 
-if ($result->status) {
-    // valid
-} else {
-    // invalid / expired
-    // optional: $result->remaining_attempts
+class SmsOtp extends OtpNotification implements ShouldQueue, ShouldBeEncrypted
+{
+    public function toSms($notifiable): string
+    {
+        return "Your code is {$this->token}";
+    }
 }
 ```
 
-### Boolean check (does NOT consume)
+Set it as `notification`, with its `channels`, in `defaults` or for one purpose. The built-in notification is sent immediately. When you queue yours, keep `ShouldBeEncrypted`, because the payload contains the code.
+
+### Phone numbers
+
+By default identifiers are trimmed and emails lowercased. Set `normalizer` to `Fisal\Otp\Support\PhoneNormalizer::class` to also treat `+20 100 123 4567` and `00201001234567` as the same number. Do not use it when numeric identifiers can be something else, such as membership ids. You can also write your own `IdentifierNormalizer`.
+
+## Events
+
+`OtpSent`, `OtpVerified`, `OtpFailed` and `OtpLocked`, in `Fisal\Otp\Events`. They carry the identifier and the purpose, never the code.
+
+## Testing your application
 
 ```php
-$isValid = Otp::isValid('201001234567', '123456', 'login');
+Otp::fake('123456');
+
+$this->post('/login', ['email' => 'user@example.com']);
+Otp::assertSent('user@example.com', 'login');
+
+$this->post('/login/verify', ['email' => 'user@example.com', 'code' => '123456'])->assertOk();
+Otp::assertVerified('user@example.com', 'login');
 ```
 
-A wrong token counts towards the same attempts limit as `validate()`.
+The fake stores, sends and throttles nothing.
+
+## Low-level API
+
+The 1.0 methods still work. They take their own arguments and do **not** throttle or normalize, so do not mix them with `Otp::for()` for the same identifier.
+
+```php
+$token = Otp::generate(
+    identifier: '201001234567',
+    tokenType: 'numeric', // or alpha_numeric
+    length: 6,            // 4 to 64
+    validity: 5,          // minutes
+    otpType: 'login'
+)->token;
+
+Otp::validate('201001234567', $token, 'login')->status; // consumes on success
+Otp::isValid('201001234567', $token, 'login');          // does not
+```
+
+## Cleaning up
+
+```php
+// routes/console.php (Laravel 11+)
+Schedule::command('otp:clean')->daily();
+```
 
 ## Security notes
 
-- **Tokens are stored as an HMAC** keyed with `APP_KEY`. The plain token is only available in the result of `generate()`. When you rotate `APP_KEY`, list the old key in `app.previous_keys` (`APP_PREVIOUS_KEYS` on Laravel 11+) or active OTPs stop working.
-- **The attempts counter is kept in the database and in the cache**, and the higher one wins. This keeps the limit working when your own transaction rolls back. Use a persistent store that does not share the OTP database connection, such as `redis` or `file`. The `array` store, or a `database` store on the same connection, does not give this protection; in that case call `validate()` outside your transactions.
-- **Sending is not rate limited.** Every `generate()` starts a new attempts counter, so throttle the endpoint that sends OTPs.
+- Codes are stored as an HMAC keyed with `APP_KEY`. When you rotate the key, list the old one in `app.previous_keys`, or active codes stop working.
+- Wrong attempts are counted in the database and in a cache store (`OTP_CACHE_STORE`), and the higher count wins. Use a persistent store that does not share the OTP database connection, such as `redis` or `file`. With `array`, or `database` on the same connection, a rollback of your own transaction can undo the count, so verify outside transactions.
 
-## Artisan
-
-Clean invalid and expired OTPs:
-
-```bash
-php artisan otp:clean
-```
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -17,6 +17,7 @@ class OtpServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->loadMigrationsFrom(__DIR__ . '/database/migrations');
+        $this->loadTranslationsFrom(__DIR__ . '/lang', 'otp');
 
         // Registered outside the console too, so Artisan::call('otp:clean') works from HTTP requests.
         $this->commands([
@@ -31,6 +32,10 @@ class OtpServiceProvider extends ServiceProvider
             $this->publishes([
                 __DIR__ . '/database/migrations' => database_path('migrations'),
             ], 'otp-migrations');
+
+            $this->publishes([
+                __DIR__ . '/lang' => $this->app->langPath('vendor/otp'),
+            ], 'otp-translations');
         }
     }
 }

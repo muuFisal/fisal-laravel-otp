@@ -32,6 +32,18 @@ abstract class TestCase extends BaseTestCase
         $app['config']->set('app.key', 'base64:' . base64_encode(str_repeat('k', 32)));
         $app['config']->set('cache.default', 'array');
         $app['config']->set('database.default', 'testing');
+
+        // SQLite in memory by default. Set OTP_TEST_MYSQL_DATABASE to run the suite on MySQL.
+        if ($database = getenv('OTP_TEST_MYSQL_DATABASE')) {
+            $app['config']->set('database.default', 'mysql');
+            $app['config']->set('database.connections.mysql', array_merge($app['config']->get('database.connections.mysql'), [
+                'host' => getenv('OTP_TEST_MYSQL_HOST') ?: '127.0.0.1',
+                'port' => getenv('OTP_TEST_MYSQL_PORT') ?: '3306',
+                'database' => $database,
+                'username' => getenv('OTP_TEST_MYSQL_USERNAME') ?: 'root',
+                'password' => getenv('OTP_TEST_MYSQL_PASSWORD') ?: '',
+            ]));
+        }
     }
 
     /**

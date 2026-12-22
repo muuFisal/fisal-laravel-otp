@@ -3,9 +3,16 @@
 namespace Fisal\Otp\Tests;
 
 use Carbon\Carbon;
+use Fisal\Otp\Events\OtpFailed;
+use Fisal\Otp\Events\OtpLocked;
+use Fisal\Otp\Events\OtpVerified;
 use Fisal\Otp\Models\Otp as OtpModel;
 use Fisal\Otp\Otp;
+use Fisal\Otp\OtpFailure;
+use Fisal\Otp\Tests\Fixtures\Purpose;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -120,8 +127,11 @@ class OtpTest extends TestCase
 
     public function test_lookup_keeps_working_on_case_insensitive_collations(): void
     {
-        DB::statement('DROP TABLE otps');
-        DB::statement('CREATE TABLE otps (id INTEGER PRIMARY KEY, identifier VARCHAR COLLATE NOCASE, otp_type VARCHAR, token VARCHAR, validity INTEGER, attempts INTEGER, valid INTEGER, created_at DATETIME, updated_at DATETIME)');
+        // MySQL is case-insensitive out of the box; SQLite needs a table that says so.
+        if (DB::connection()->getDriverName() === 'sqlite') {
+            DB::statement('DROP TABLE otps');
+            DB::statement('CREATE TABLE otps (id INTEGER PRIMARY KEY, identifier VARCHAR COLLATE NOCASE, otp_type VARCHAR COLLATE NOCASE, token VARCHAR, validity INTEGER, attempts INTEGER, valid INTEGER, expires_at DATETIME, created_at DATETIME, updated_at DATETIME, UNIQUE (identifier, otp_type))');
+        }
 
         $otp = new Otp();
         $token = $otp->generate('User@Example.com')->token;
@@ -221,37 +231,98 @@ class OtpTest extends TestCase
         $this->assertTrue($otp->validate('user', $otp->generate('user')->token)->status);
     }
 
-    public function test_success_consumes_every_active_otp_of_the_same_purpose(): void
+    public function test_a_new_otp_replaces_the_locked_or_active_one_in_place(): void
     {
         $otp = new Otp();
-        $old = $otp->generate('user')->token;
-        $duplicate = OtpModel::query()->first()->getAttributes();
-        $new = $otp->generate('user')->token;
-        $otp->generate('user', otpType: 'login');
-        // Simulate the older row surviving a concurrent generate().
-        DB::table('otps')->insert($duplicate);
+        $old = $otp->generate('user', 'numeric', 8)->token;
+        $new = $otp->generate('user', 'numeric', 8)->token;
 
+        $this->assertSame(1, OtpModel::query()->count());
+        $this->assertFalse($otp->isValid('user', $old));
         $this->assertTrue($otp->validate('user', $new)->status);
-        $this->assertFalse($otp->validate('user', $old)->status);
-        $this->assertSame(['login'], OtpModel::query()->pluck('otp_type')->all());
     }
 
-    public function test_a_failed_insert_keeps_the_previous_otp(): void
+    public function test_the_database_rejects_a_second_row_for_the_same_purpose(): void
+    {
+        (new Otp())->generate('user');
+        $row = (array) DB::table('otps')->first();
+        unset($row['id']);
+
+        $this->expectException(QueryException::class);
+        DB::table('otps')->insert($row);
+    }
+
+    public function test_the_same_code_issued_twice_gets_a_fresh_counter(): void
+    {
+        config()->set('otp.max_attempts', 1);
+        $otp = new class extends Otp {
+            protected function randomToken(string $characters, int $length): string
+            {
+                return '1234';
+            }
+        };
+
+        $otp->generate('user');
+        $otp->validate('user', '9999');
+        $otp->generate('user');
+
+        $this->assertTrue($otp->validate('user', '1234')->status);
+    }
+
+    public function test_purposes_can_be_backed_enums(): void
     {
         $otp = new Otp();
+        $token = $otp->generate('user', otpType: Purpose::Login)->token;
+
+        $this->assertFalse($otp->isValid('user', $token));
+        $this->assertTrue($otp->isValid('user', $token, 'login'));
+        $this->assertTrue($otp->validate('user', $token, Purpose::Login)->status);
+    }
+
+    public function test_results_expose_a_reason_and_keep_the_1_0_messages(): void
+    {
+        config()->set('otp.max_attempts', 2);
+        $otp = new Otp();
+
+        $missing = $otp->validate('user', '1234');
+        $this->assertSame([OtpFailure::NotFound, 'OTP does not exist'], [$missing->reason, $missing->message]);
+        $this->assertFalse(isset($missing->remaining_attempts));
+
+        $wrong = $this->wrongToken($otp->generate('user')->token);
+        $this->assertSame(OtpFailure::Invalid, $otp->validate('user', $wrong)->reason);
+        $this->assertSame(OtpFailure::Locked, $otp->validate('user', $wrong)->reason);
+        $after = $otp->validate('user', $wrong);
+        $this->assertSame([OtpFailure::Locked, 'OTP does not exist'], [$after->reason, $after->message]);
+
         $token = $otp->generate('user')->token;
-        OtpModel::creating(fn () => throw new RuntimeException('insert failed'));
+        $this->expire(OtpModel::query()->first());
+        $this->assertSame(OtpFailure::Expired, $otp->validate('user', $token)->reason);
+        $this->assertSame(OtpFailure::Expired, $otp->validate('user', $token)->reason);
 
-        try {
-            $otp->generate('user');
-            $this->fail('Expected the insert to fail.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('insert failed', $e->getMessage());
-        } finally {
-            OtpModel::flushEventListeners();
-        }
+        $success = $otp->validate('user', $otp->generate('user')->token);
+        $this->assertNull($success->reason);
+        $this->assertSame('{"status":true,"message":"OTP is valid"}', json_encode($success));
+    }
 
-        $this->assertTrue($otp->validate('user', $token)->status);
+    public function test_events_are_dispatched_without_the_token(): void
+    {
+        config()->set('otp.max_attempts', 2);
+        Event::fake([OtpVerified::class, OtpFailed::class, OtpLocked::class]);
+        $otp = new Otp();
+
+        $token = $otp->generate('user', otpType: 'login')->token;
+        $otp->isValid('user', $token, 'login');
+        Event::assertNotDispatched(OtpVerified::class);
+
+        $otp->validate('user', $token, 'login');
+        Event::assertDispatched(OtpVerified::class, fn ($e) => $e->identifier === 'user' && $e->purpose === 'login');
+
+        $wrong = $this->wrongToken($otp->generate('user', otpType: 'login')->token);
+        $otp->validate('user', $wrong, 'login');
+        Event::assertDispatched(OtpFailed::class, fn ($e) => $e->reason === OtpFailure::Invalid);
+        Event::assertNotDispatched(OtpLocked::class);
+        $otp->validate('user', $wrong, 'login');
+        Event::assertDispatchedTimes(OtpLocked::class, 1);
     }
 
     public function test_numeric_tokens_have_the_requested_shape(): void
@@ -304,7 +375,7 @@ class OtpTest extends TestCase
 
     private function expire(OtpModel $row): void
     {
-        $row->created_at = Carbon::now()->subMinutes($row->validity + 5);
+        $row->expires_at = Carbon::now()->subMinute();
         $row->save();
     }
 

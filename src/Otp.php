@@ -2,12 +2,19 @@
 
 namespace Fisal\Otp;
 
+use BackedEnum;
 use Carbon\Carbon;
+use Fisal\Otp\Contracts\IdentifierNormalizer;
+use Fisal\Otp\Events\OtpFailed;
+use Fisal\Otp\Events\OtpLocked;
+use Fisal\Otp\Events\OtpVerified;
 use Fisal\Otp\Models\Otp as Model;
+use Fisal\Otp\Support\DefaultNormalizer;
+use Fisal\Otp\Support\Purpose;
 use Illuminate\Contracts\Cache\Repository;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -23,13 +30,21 @@ class Otp
     private const ALPHANUMERIC_CHARACTERS = '23456789abcdefghjkmnpqrstuvwxyz';
 
     /**
-     * Generate a new OTP and replace the active one for the same identifier and type.
+     * Start here in new code: applies the purpose settings, normalization and send limits from config/otp.php.
+     */
+    public function for(string $identifier, string|BackedEnum $purpose = 'default'): PendingOtp
+    {
+        return $this->pending($this->normalize($identifier), Purpose::name($purpose));
+    }
+
+    /**
+     * Low-level: generate a new OTP and replace the active one for the same identifier and type.
      *
      * @param string $identifier  Anything you want to bind OTP to (phone/email/user_id/etc.)
      * @param string $tokenType   Token generation type: numeric|alpha_numeric
      * @param int    $length      OTP length (4 to 64)
      * @param int    $validity    Validity in minutes (at least 1)
-     * @param string $otpType     Purpose/type: e.g. login|2fa|password_reset (bind validation to this type)
+     * @param string|BackedEnum $otpType  Purpose/type: e.g. login|2fa|password_reset (bind validation to this type)
      *
      * @throws InvalidArgumentException When an argument is out of range or the token type is unknown.
      * @throws RuntimeException         When the application key is missing.
@@ -39,8 +54,10 @@ class Otp
         string $tokenType = 'numeric',
         int $length = 4,
         int $validity = 10,
-        string $otpType = 'default'
-    ): object {
+        string|BackedEnum $otpType = 'default'
+    ): OtpResult {
+        $otpType = Purpose::name($otpType);
+
         if ($length < self::MIN_LENGTH || $length > self::MAX_LENGTH) {
             throw new InvalidArgumentException(
                 sprintf('OTP length must be between %d and %d.', self::MIN_LENGTH, self::MAX_LENGTH)
@@ -59,109 +76,128 @@ class Otp
 
         $hash = $this->hash($identifier, $otpType, $token, $this->keys()[0]);
 
-        // Insert first, then drop the older ones: a failed insert keeps the previous OTP usable,
-        // and no transaction is needed, which avoids gap-lock deadlocks on MySQL.
-        $otp = Model::create([
+        $now = Carbon::now();
+
+        // One row per identifier and type: the upsert replaces it atomically, also under concurrent requests.
+        DB::transaction(fn () => Model::query()->upsert([[
             'identifier' => $identifier,
             'otp_type'   => $otpType,
             'token'      => $hash,
             'validity'   => $validity,
             'attempts'   => 0,
             'valid'      => true,
-        ]);
+            'expires_at' => $now->copy()->addMinutes($validity),
+            'created_at' => $now,
+        ]], ['identifier', 'otp_type'], [
+            'identifier', 'otp_type', 'token', 'validity', 'attempts', 'valid', 'expires_at', 'created_at',
+        ]), 3);
 
-        $this->active($identifier, $otpType)->where('id', '<', $otp->getKey())->delete();
+        // The same code can come up twice in a row; it must not inherit the old counter.
+        $this->cache()->forget($this->attemptsKey($hash));
 
-        return (object) [
-            'status'  => true,
-            'token'   => $token,
-            'message' => 'OTP generated',
-        ];
+        return new OtpResult(true, 'OTP generated', $token);
     }
 
     /**
      * Boolean check that does NOT consume the OTP. Wrong tokens count towards the attempts limit.
      */
-    public function isValid(string $identifier, string $token, string $otpType = 'default'): bool
+    public function isValid(string $identifier, string $token, string|BackedEnum $otpType = 'default'): bool
     {
-        return $this->check($identifier, $token, $otpType, false)->status;
+        return $this->check($identifier, $token, $otpType)->status;
     }
 
     /**
      * Validate an OTP with an expiry check, an attempts limit (config: otp.max_attempts)
      * and type binding. The OTP is consumed on success.
      */
-    public function validate(string $identifier, string $token, string $otpType = 'default'): object
+    public function validate(string $identifier, string $token, string|BackedEnum $otpType = 'default'): OtpResult
     {
-        return $this->check($identifier, $token, $otpType, true);
+        return $this->attempt($identifier, $token, Purpose::name($otpType), true);
     }
 
-    private function check(string $identifier, string $token, string $otpType, bool $consume): object
+    /**
+     * Same as validate(), but the OTP is not consumed. Wrong tokens count towards the attempts limit.
+     */
+    public function check(string $identifier, string $token, string|BackedEnum $otpType = 'default'): OtpResult
     {
-        $maxAttempts = max(1, (int) config('otp.max_attempts', 5));
-
-        return DB::transaction(function () use ($identifier, $token, $otpType, $consume, $maxAttempts) {
-            $otp = $this->active($identifier, $otpType)
-                ->lockForUpdate()
-                ->latest('id')
-                ->first();
-
-            if (! $otp) {
-                return (object) [
-                    'status'  => false,
-                    'message' => 'OTP does not exist',
-                ];
-            }
-
-            if ($this->isExpired($otp)) {
-                $otp->update(['valid' => false]);
-
-                return (object) [
-                    'status'  => false,
-                    'message' => 'OTP Expired',
-                ];
-            }
-
-            $attempts = $this->attempts($otp);
-
-            if ($attempts >= $maxAttempts || ! $this->matches($otp, $token)) {
-                $attempts = min($maxAttempts, $attempts + 1);
-                $this->recordAttempts($otp, $attempts, $maxAttempts);
-
-                return (object) [
-                    'status'             => false,
-                    'message'            => 'OTP is not valid',
-                    'remaining_attempts' => $maxAttempts - $attempts,
-                ];
-            }
-
-            if ($consume) {
-                $this->active($identifier, $otpType)->delete();
-            }
-
-            return (object) [
-                'status'  => true,
-                'message' => 'OTP is valid',
-            ];
-        });
+        return $this->attempt($identifier, $token, Purpose::name($otpType), false);
     }
 
-    private function active(string $identifier, string $otpType): Builder
+    protected function pending(string $identifier, string $purpose): PendingOtp
     {
-        return Model::query()
+        return new PendingOtp($this, $identifier, $purpose);
+    }
+
+    protected function normalize(string $identifier): string
+    {
+        /** @var IdentifierNormalizer $normalizer */
+        $normalizer = app(config('otp.normalizer') ?? DefaultNormalizer::class);
+
+        return $normalizer->normalize($identifier);
+    }
+
+    private function attempt(string $identifier, string $token, string $otpType, bool $consume): OtpResult
+    {
+        $result = DB::transaction(
+            fn () => $this->attemptLocked($identifier, $token, $otpType, $consume)
+        );
+
+        if ($result->reason) {
+            Event::dispatch(new OtpFailed($identifier, $otpType, $result->reason));
+
+            if ($result->remaining_attempts === 0) {
+                Event::dispatch(new OtpLocked($identifier, $otpType));
+            }
+        } elseif ($consume) {
+            Event::dispatch(new OtpVerified($identifier, $otpType));
+        }
+
+        return $result;
+    }
+
+    private function attemptLocked(string $identifier, string $token, string $otpType, bool $consume): OtpResult
+    {
+        $maxAttempts = Purpose::maxAttempts($otpType);
+
+        $otp = Model::query()
             ->where('identifier', $identifier)
             ->where('otp_type', $otpType)
-            ->where('valid', true);
-    }
+            ->lockForUpdate()
+            ->first();
 
-    private function isExpired(Model $otp): bool
-    {
-        return Carbon::now()->greaterThan($this->expiresAt($otp));
-    }
+        if (! $otp?->valid) {
+            return new OtpResult(false, 'OTP does not exist', reason: match (true) {
+                $otp === null => OtpFailure::NotFound,
+                $otp->attempts >= $maxAttempts => OtpFailure::Locked,
+                default => OtpFailure::Expired,
+            });
+        }
 
-    private function expiresAt(Model $otp): Carbon
-    {
-        return Carbon::parse($otp->created_at)->addMinutes($otp->validity);
+        if (! $otp->expires_at || $otp->expires_at->isPast()) {
+            $otp->update(['valid' => false]);
+
+            return new OtpResult(false, 'OTP Expired', reason: OtpFailure::Expired);
+        }
+
+        $attempts = $this->attempts($otp);
+
+        if ($attempts >= $maxAttempts || ! $this->matches($otp, $token)) {
+            $attempts = min($maxAttempts, $attempts + 1);
+            $this->recordAttempts($otp, $attempts, $maxAttempts);
+
+            return new OtpResult(
+                false,
+                'OTP is not valid',
+                reason: $attempts >= $maxAttempts ? OtpFailure::Locked : OtpFailure::Invalid,
+                remaining_attempts: $maxAttempts - $attempts
+            );
+        }
+
+        if ($consume) {
+            $otp->delete();
+        }
+
+        return new OtpResult(true, 'OTP is valid');
     }
 
     /**
@@ -170,12 +206,12 @@ class Otp
      */
     private function attempts(Model $otp): int
     {
-        return max($otp->attempts, (int) $this->cache()->get($this->attemptsKey($otp), 0));
+        return max($otp->attempts, (int) $this->cache()->get($this->attemptsKey($otp->token), 0));
     }
 
     private function recordAttempts(Model $otp, int $attempts, int $maxAttempts): void
     {
-        $this->cache()->put($this->attemptsKey($otp), $attempts, $this->expiresAt($otp)->addMinute());
+        $this->cache()->put($this->attemptsKey($otp->token), $attempts, $otp->expires_at->copy()->addMinute());
 
         $otp->update([
             'attempts' => $attempts,
@@ -183,9 +219,10 @@ class Otp
         ]);
     }
 
-    private function attemptsKey(Model $otp): string
+    /** The stored hash already binds the identifier, the type and the code. */
+    private function attemptsKey(string $hash): string
     {
-        return 'otp:attempts:' . hash('sha256', $otp->getKey() . '|' . $otp->token);
+        return 'otp:attempts:' . hash('sha256', $hash);
     }
 
     private function cache(): Repository
@@ -229,7 +266,7 @@ class Otp
         return [$current, ...array_values(array_filter((array) config('app.previous_keys', [])))];
     }
 
-    private function randomToken(string $characters, int $length): string
+    protected function randomToken(string $characters, int $length): string
     {
         $token = '';
         $last = strlen($characters) - 1;

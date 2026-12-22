@@ -6,6 +6,8 @@ use Carbon\Carbon;
 use Fisal\Otp\Models\Otp as OtpModel;
 use Fisal\Otp\Otp as OtpService;
 use Fisal\Otp\OtpServiceProvider;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 use Otp;
 
@@ -40,6 +42,28 @@ class PackageTest extends TestCase
         $this->assertCount(1, ServiceProvider::pathsToPublish(OtpServiceProvider::class, 'otp-migrations'));
     }
 
+    public function test_the_upgrade_migration_runs_on_a_1_0_table_with_duplicates_and_reverts(): void
+    {
+        $upgrade = require __DIR__ . '/../src/database/migrations/2026_12_22_000000_upgrade_otps_table.php';
+        $upgrade->down();
+        $this->assertFalse(Schema::hasColumn('otps', 'expires_at'));
+
+        $row = ['identifier' => 'user', 'otp_type' => 'login', 'token' => '1234', 'validity' => 10];
+        DB::table('otps')->insert([$row, $row]);
+        $upgrade->up();
+
+        $this->assertTrue(Schema::hasColumn('otps', 'expires_at'));
+        $this->assertSame(0, DB::table('otps')->count());
+        $this->assertTrue((new OtpService())->generate('user')->status);
+    }
+
+    public function test_translations_have_the_same_keys(): void
+    {
+        $keys = fn (string $locale) => array_keys(\Illuminate\Support\Arr::dot(require __DIR__ . "/../src/lang/{$locale}/otp.php"));
+
+        $this->assertSame($keys('en'), $keys('ar'));
+    }
+
     public function test_clean_command_removes_only_invalid_and_expired_otps(): void
     {
         $otp = new OtpService();
@@ -47,7 +71,7 @@ class PackageTest extends TestCase
             $otp->generate($identifier);
         }
         OtpModel::query()->where('identifier', 'invalid')->update(['valid' => false]);
-        OtpModel::query()->where('identifier', 'expired')->update(['created_at' => Carbon::now()->subHour()]);
+        OtpModel::query()->where('identifier', 'expired')->update(['expires_at' => Carbon::now()->subHour()]);
 
         $this->artisan('otp:clean')->assertExitCode(0);
 
