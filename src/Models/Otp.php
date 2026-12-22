@@ -17,6 +17,10 @@ class Otp extends Model
         'valid',
     ];
 
+    protected $hidden = [
+        'token',
+    ];
+
     protected $casts = [
         'valid'    => 'boolean',
         'attempts' => 'integer',

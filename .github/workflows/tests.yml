@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    name: PHP ${{ matrix.php }} - Testbench ${{ matrix.testbench }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Testbench 7 to 11 map to Laravel 9 to 13.
+          - { php: '8.1', testbench: '7' }
+          - { php: '8.1', testbench: '8' }
+          - { php: '8.2', testbench: '9' }
+          - { php: '8.2', testbench: '10' }
+          - { php: '8.3', testbench: '11' }
+          - { php: '8.4', testbench: '9' }
+          - { php: '8.4', testbench: '10' }
+          - { php: '8.4', testbench: '11' }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+
+      # End-of-life Laravel versions have open advisories, which Composer blocks by default.
+      - name: Install dependencies
+        run: |
+          composer config policy.advisories.block false
+          composer require --dev "orchestra/testbench:^${{ matrix.testbench }}.0" --no-update
+          composer update --prefer-dist --no-interaction --no-progress
+
+      - run: vendor/bin/phpunit
