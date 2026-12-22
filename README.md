@@ -1,5 +1,10 @@
 # fisal/laravel-otp
 
+[![Tests](https://github.com/muuFisal/fisal-laravel-otp/actions/workflows/tests.yml/badge.svg)](https://github.com/muuFisal/fisal-laravel-otp/actions/workflows/tests.yml)
+[![Latest version](https://img.shields.io/packagist/v/fisal/laravel-otp)](https://packagist.org/packages/fisal/laravel-otp)
+[![Downloads](https://img.shields.io/packagist/dt/fisal/laravel-otp)](https://packagist.org/packages/fisal/laravel-otp)
+[![License](https://img.shields.io/packagist/l/fisal/laravel-otp)](LICENSE)
+
 One-time passwords for Laravel: generate, send, throttle and verify, with one active code per purpose.
 
 - Codes are bound to an identifier and a purpose (`login`, `password_reset`, ...) and stored hashed.
@@ -14,11 +19,19 @@ Supports PHP 8.1+ and Laravel 9 to 13.
 ## Installation
 
 ```bash
-composer require fisal/laravel-otp
+composer require fisal/laravel-otp:^2.0
 php artisan migrate
 ```
 
-Upgrading from 1.0? Read the [upgrade notes](CHANGELOG.md) first.
+Upgrading from 1.x? Follow the [upgrade guide](UPGRADE.md).
+
+## What is new in 2.0
+
+- `Otp::for()`: one fluent API to send, throttle and verify, with settings per purpose.
+- Hashed codes, a safer attempts limit, and one active code per purpose guaranteed by the database.
+- `ValidOtp` rule, events, failure reasons, Arabic and English messages, and `Otp::fake()`.
+
+The full list is in the [changelog](CHANGELOG.md).
 
 ## Usage
 
@@ -163,6 +176,10 @@ Schedule::command('otp:clean')->daily();
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
+## Credits
+
+Maintained by [Mohamed Fisal](https://mohamed-fisal.com). Version 1 was based on the OTP package by Michael Okoh.
+
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

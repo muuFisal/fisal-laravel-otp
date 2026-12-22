@@ -1,17 +1,20 @@
 # Changelog
 
-## 1.1.0 - Unreleased
+This project follows [Semantic Versioning](https://semver.org).
 
-### Upgrade notes
+## [2.0.0] - 2026-12-22
 
-- Run `php artisan migrate`. The migration **deletes every stored OTP**, because the old plain-text codes can no longer be verified. Users have to request a new one.
-- `APP_KEY` must be set, and the cache store used for attempts must be working (`OTP_CACHE_STORE`).
-- `isValid()` now counts wrong tokens and can lock the OTP.
-- The global `Otp` alias is now a facade. Code that did `new \Otp()` or type-hinted `\Otp` must use `Fisal\Otp\Otp`.
+A security and usability release. See [UPGRADE.md](UPGRADE.md) before updating from 1.x.
+
+### Breaking changes
+
+- A new migration is required, and it deletes every stored OTP.
+- `APP_KEY` and a working cache store are required.
+- The global `Otp` alias is a facade instead of the service class.
+- `isValid()` counts wrong tokens and can lock the OTP.
 - `generate()` rejects lengths outside 4 to 64 and validity below 1 minute.
-- Results are read-only `OtpResult` objects instead of `stdClass`. `status`, `message`, `token` and `remaining_attempts` read the same as before.
+- Results are read-only `OtpResult` objects instead of `stdClass`.
 - Classes that extend `Fisal\Otp\Otp` must accept `string|BackedEnum $otpType`.
-- Expiry is read from the new `expires_at` column, not from `created_at` plus `validity`.
 
 ### Security
 
@@ -42,3 +45,28 @@
 - `otp:clean` deletes with queries instead of loading every active OTP.
 - The create migration is an anonymous class, so it cannot clash with one in the application.
 - Redundant indexes on the `otps` table are gone.
+
+## [1.0.3] - 2026-02-13
+
+- Allow Laravel 12 and 13, and newer PHP versions.
+
+## [1.0.2] - 2026-02-13
+
+- Improve the Composer metadata: description, keywords, homepage and support links.
+- Allow PHPUnit 11 for development.
+
+## [1.0.1] - 2026-02-13
+
+- Update the license and add the maintainer information.
+
+## [1.0.0] - 2026-02-13
+
+- First release, based on the OTP package by Michael Okoh.
+- Bind OTPs to a type, such as `login` or `2fa`.
+- Limit wrong attempts.
+
+[2.0.0]: https://github.com/muuFisal/fisal-laravel-otp/compare/v1.0.3...v2.0.0
+[1.0.3]: https://github.com/muuFisal/fisal-laravel-otp/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/muuFisal/fisal-laravel-otp/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/muuFisal/fisal-laravel-otp/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/muuFisal/fisal-laravel-otp/releases/tag/v1.0.0

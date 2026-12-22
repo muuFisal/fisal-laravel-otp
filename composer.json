@@ -1,6 +1,6 @@
 {
   "name": "fisal/laravel-otp",
-  "description": "Laravel OTP package with OTP type binding and attempts limiting.",
+  "description": "One-time passwords for Laravel: generate, send, throttle and verify, with hashed codes, attempts limiting and a testing fake.",
   "type": "library",
   "license": "MIT",
   "keywords": ["laravel", "otp", "2fa", "2factor", "verification", "one-time-password"],
@@ -37,7 +37,7 @@
       }
     },
     "branch-alias": {
-      "dev-main": "1.x-dev"
+      "dev-main": "2.x-dev"
     }
   },
   "require": {
