@@ -46,6 +46,8 @@ class Otp
      * @param int    $validity    Validity in minutes (at least 1)
      * @param string|BackedEnum $otpType  Purpose/type: e.g. login|2fa|password_reset (bind validation to this type)
      *
+     * @return OtpResult Declared as object, like in 1.0, so existing mocks and subclasses keep working.
+     *
      * @throws InvalidArgumentException When an argument is out of range or the token type is unknown.
      * @throws RuntimeException         When the application key is missing.
      */
@@ -55,7 +57,7 @@ class Otp
         int $length = 4,
         int $validity = 10,
         string|BackedEnum $otpType = 'default'
-    ): OtpResult {
+    ): object {
         $otpType = Purpose::name($otpType);
 
         if ($length < self::MIN_LENGTH || $length > self::MAX_LENGTH) {
@@ -109,8 +111,10 @@ class Otp
     /**
      * Validate an OTP with an expiry check, an attempts limit (config: otp.max_attempts)
      * and type binding. The OTP is consumed on success.
+     *
+     * @return OtpResult Declared as object, like in 1.0, so existing mocks and subclasses keep working.
      */
-    public function validate(string $identifier, string $token, string|BackedEnum $otpType = 'default'): OtpResult
+    public function validate(string $identifier, string $token, string|BackedEnum $otpType = 'default'): object
     {
         return $this->attempt($identifier, $token, Purpose::name($otpType), true);
     }

@@ -36,6 +36,17 @@ class PackageTest extends TestCase
         $this->assertSame(app(OtpService::class), app(OtpService::class));
     }
 
+    public function test_applications_can_still_mock_the_1_0_methods_with_plain_objects(): void
+    {
+        $this->mock(OtpService::class, function ($mock) {
+            $mock->shouldReceive('generate')->andReturn((object) ['status' => false]);
+            $mock->shouldReceive('validate')->andReturn((object) ['status' => true]);
+        });
+
+        $this->assertFalse(app(OtpService::class)->generate('user')->status);
+        $this->assertTrue(app(OtpService::class)->validate('user', '1234')->status);
+    }
+
     public function test_config_and_migrations_are_publishable(): void
     {
         $this->assertCount(1, ServiceProvider::pathsToPublish(OtpServiceProvider::class, 'otp-config'));
